@@ -558,6 +558,34 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 
         #endregion
 
+        #region RichEdit font substitution
+
+        // RICHEDIT auto-substitutes a *separate* font for characters it treats as
+        // non-Latin (the IMF_AUTOFONT / IMF_DUALFONT language options). Box-drawing
+        // glyphs (U+2500..U+257F, e.g. tree.exe output) fall in that bucket, so they
+        // render in a different font than the ASCII text even though the console font
+        // (Courier New) contains them. Clearing those options makes the control draw
+        // everything in the one selected font.
+        private const int WM_USER = 0x0400;
+        private const int EM_SETLANGOPTIONS = WM_USER + 120;
+        private const int EM_GETLANGOPTIONS = WM_USER + 121;
+        private const int IMF_AUTOFONT = 0x0002;
+        private const int IMF_AUTOFONTSIZEADJUST = 0x0010;
+        private const int IMF_DUALFONT = 0x0080;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int options = SendMessage(this.Handle, EM_GETLANGOPTIONS, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            options &= ~(IMF_AUTOFONT | IMF_AUTOFONTSIZEADJUST | IMF_DUALFONT);
+            SendMessage(this.Handle, EM_SETLANGOPTIONS, IntPtr.Zero, (IntPtr)options);
+        }
+
+        #endregion
+
         #region ANSI colour rendering
 
         // A running cmd.exe writes to a redirected pipe, so console tools normally
