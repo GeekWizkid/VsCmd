@@ -59,12 +59,25 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         /// <summary>
         /// Returns the registry key for code window font and colors options.
         /// </summary>
+        /// <remarks>
+        /// The add-in runs in VS2005 (8.0) and VS2008 (9.0), so probe the newer hive
+        /// first and fall back; hard-coding 8.0 left VS2008 users with the default font
+        /// and colours instead of the ones set in the editor. Callers own the returned
+        /// key and must Close() it.
+        /// </remarks>
         public static RegistryKey CodeWindowSettingsKey
         {
             get
             {
-                return Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\VisualStudio\8.0\FontAndColors\" +
-                    Strings.CodeWindowGUID);
+                string[] versions = new string[] { "9.0", "8.0" };
+                for (int i = 0; i < versions.Length; i++)
+                {
+                    RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\VisualStudio\" + versions[i] + @"\FontAndColors\" +
+                        Strings.CodeWindowGUID);
+                    if (key != null) { return key; }
+                }
+                return null;
             }
         }
 
@@ -116,10 +129,15 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             get
             {
                 System.Drawing.Font font = new System.Drawing.Font("Courier New", 8);
-                if (CodeWindowSettingsKey != null)
+                RegistryKey key = CodeWindowSettingsKey;
+                if (key != null)
                 {
-                    font = new System.Drawing.Font(CodeWindowSettingsKey.GetValue("FontName", "Courier New").ToString(),
-                        (int)(CodeWindowSettingsKey.GetValue("FontPointSize", 8)));
+                    try
+                    {
+                        font = new System.Drawing.Font(key.GetValue("FontName", "Courier New").ToString(),
+                            (int)(key.GetValue("FontPointSize", 8)));
+                    }
+                    finally { key.Close(); }
                 }
                 return font;
             }
@@ -134,13 +152,18 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             get
             {
                 System.Drawing.Color foreColor = System.Drawing.Color.Black;
-                if (CodeWindowSettingsKey != null)
+                RegistryKey key = CodeWindowSettingsKey;
+                if (key != null)
                 {
-                    int color = (int)(CodeWindowSettingsKey.GetValue("Plain Text Foreground", 0xffffffff));
-                    if (color != 0x02000000)
+                    try
                     {
-                        foreColor = VisualStudioValueToColor(color);
+                        int color = (int)(key.GetValue("Plain Text Foreground", 0xffffffff));
+                        if (color != 0x02000000)
+                        {
+                            foreColor = VisualStudioValueToColor(color);
+                        }
                     }
+                    finally { key.Close(); }
                 }
                 return foreColor;
             }
@@ -155,13 +178,18 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             get
             {
                 System.Drawing.Color backColor = System.Drawing.Color.White;
-                if (CodeWindowSettingsKey != null)
+                RegistryKey key = CodeWindowSettingsKey;
+                if (key != null)
                 {
-                    int color = (int)(CodeWindowSettingsKey.GetValue("Plain Text Background",0xff000000));
-                    if (color != 0x02000000)
+                    try
                     {
-                        backColor = VisualStudioValueToColor(color);
+                        int color = (int)(key.GetValue("Plain Text Background", 0xff000000));
+                        if (color != 0x02000000)
+                        {
+                            backColor = VisualStudioValueToColor(color);
+                        }
                     }
+                    finally { key.Close(); }
                 }
                 return backColor;
             }

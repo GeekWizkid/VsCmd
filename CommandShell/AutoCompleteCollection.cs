@@ -56,13 +56,29 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 				this.filterBy = matchWhat;
                 this.currentPrefix = match;
 				FileSystemInfo[] entries;
-				DirectoryInfo di = new DirectoryInfo(this.lookupDirectory);
-				if (matchWhat == AutoCompleteTypes.Both )
-                    entries = di.GetFileSystemInfos(match + "*");
-				else if (matchWhat == AutoCompleteTypes.Directories )
-                    entries = di.GetDirectories(match + "*");
-				else
-                    entries = di.GetFiles(match + "*");
+                try
+                {
+                    DirectoryInfo di = new DirectoryInfo(this.lookupDirectory);
+                    if (matchWhat == AutoCompleteTypes.Both)
+                        entries = di.GetFileSystemInfos(match + "*");
+                    else if (matchWhat == AutoCompleteTypes.Directories)
+                        entries = di.GetDirectories(match + "*");
+                    else
+                        entries = di.GetFiles(match + "*");
+                }
+                catch (IOException)
+                {
+                    // The directory is mistyped, unreadable or vanished since the prompt
+                    // was printed. Leave the list empty, and forget the cache key so the
+                    // next Tab looks again instead of serving this empty result forever.
+                    this.lookupDirectory = null;
+                    return;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    this.lookupDirectory = null;
+                    return;
+                }
                 foreach (FileSystemInfo entry in entries)
                 {
                     this.AddLast(entry);

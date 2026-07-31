@@ -8,6 +8,7 @@ using Microsoft.Win32;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
 {
@@ -56,6 +57,17 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
         /// Last command executed by user
         /// </summary>
         private string lastCommand;
+
+        /// <summary>
+        /// Last directory successfully parsed out of a prompt line, used as the fallback
+        /// when the current line is not a prompt (see GetCurrentWorkingDirectory).
+        /// </summary>
+        private string lastKnownDirectory;
+
+        /// <summary>
+        /// Scratch batch file used to carry non-ASCII commands (see WriteCommandBatch).
+        /// </summary>
+        private string commandBatchPath;
 
         /// <summary>
         /// Object to be used for thread syncing
@@ -120,13 +132,71 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
             catch { return new UTF8Encoding(false); }
         }
 
+        /// <summary>
+        /// True when the command cannot be written to cmd.exe's redirected stdin directly.
+        /// With the console in UTF-8 (the "Beta: use Unicode UTF-8 worldwide" option, where
+        /// GetOEMCP reports 65001) cmd.exe cannot decode non-ASCII from a *pipe*: every
+        /// such byte comes back as U+FFFD, whatever encoding it was written in. Typed
+        /// Cyrillic, umlauts and accents were therefore mangled. Single-byte consoles are
+        /// unaffected, so the workaround below is used only where it is needed.
+        /// </summary>
+        private static bool RequiresBatchIndirection(string command)
+        {
+            if (string.IsNullOrEmpty(command)) { return false; }
+            if (GetOEMCP() != 65001) { return false; }
+            for (int i = 0; i < command.Length; i++)
+            {
+                if (command[i] > 127) { return true; }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Writes the command to a UTF-8 batch file that can be invoked with a pure-ASCII
+        /// "call". Reading a batch file goes through cmd's file parser rather than the
+        /// broken pipe path, so the text survives intact; "call" keeps it in the same
+        /// shell, so cd, set and friends still affect the session.
+        /// </summary>
+        private string WriteCommandBatch(string command)
+        {
+            try
+            {
+                if (this.commandBatchPath == null)
+                {
+                    this.commandBatchPath = Path.Combine(Path.GetTempPath(),
+                        "VSCmdShell-" + Process.GetCurrentProcess().Id.ToString() +
+                        "-" + this.GetHashCode().ToString("X") + ".cmd");
+                }
+                // No BOM: cmd would treat it as part of the first command.
+                using (StreamWriter batch = new StreamWriter(this.commandBatchPath, false, new UTF8Encoding(false)))
+                {
+                    // Suppress the batch's own line echo - the shell echoes the "call"
+                    // itself, and ECHO is restored when the batch returns.
+                    batch.WriteLine("@echo off");
+                    batch.WriteLine(command);
+                }
+                return this.commandBatchPath;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
         public void ExecuteCommand(string command)
         {
-            lastCommand = command;
+            string wireCommand = command;
+            if (RequiresBatchIndirection(command))
+            {
+                string batch = WriteCommandBatch(command);
+                if (batch != null) { wireCommand = "call \"" + batch + "\""; }
+            }
+
+            // Remember what actually goes down the pipe, including its newline: cmd echoes
+            // it back and OnOutputInput strips that echo so it is not shown twice.
+            lastCommand = wireCommand + "\r\n";
 
             //Send the command in the console's own code page (see GetCmdEncoding).
             StreamWriter writer = new StreamWriter(this.InputStream.BaseStream, GetCmdEncoding());
-            writer.WriteLine(command);
+            writer.WriteLine(wireCommand);
             writer.Flush();
         }
 
@@ -142,36 +212,74 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
             return System.Environment.ExpandEnvironmentVariables(input);
         }
 
+        /// <summary>
+        /// Locates vsvars32.bat so the shell starts with the Visual Studio build tools on
+        /// PATH. The add-in supports both VS2005 (8.0) and VS2008 (9.0), so probe the
+        /// newer version first and fall back; returns null when neither is installed (or
+        /// the registry is unreadable), in which case a plain cmd.exe is started instead.
+        /// This must not throw: it runs while the tool window is being created.
+        /// </summary>
+        private static string FindVsVarsBatch()
+        {
+            string[] versions = new string[] { "9.0", "8.0" };
+            for (int i = 0; i < versions.Length; i++)
+            {
+                RegistryKey key = null;
+                try
+                {
+                    key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\Microsoft\\VisualStudio\\" + versions[i]);
+                    if (key == null) { continue; }
+                    string installDir = key.GetValue("InstallDir") as string;
+                    // InstallDir points at ...\Common7\IDE\ - strip "\IDE\" to reach
+                    // ...\Common7, where the tools directory lives next to it.
+                    if (string.IsNullOrEmpty(installDir) || installDir.Length < 6) { continue; }
+                    string batch = installDir.Substring(0, installDir.Length - 5) + "\\tools\\vsvars32.bat";
+                    if (File.Exists(batch)) { return batch; }
+                }
+                catch (System.Security.SecurityException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (IOException) { }
+                finally
+                {
+                    if (key != null) { key.Close(); }
+                }
+            }
+            return null;
+        }
+
         public void InitializeShellProcess(IShellUI ui, string startingDirectory)
         {
             lock (this.syncObject)
             {
                 this.shellUI = ui;
 
-                //HACK: Polling from the registry to build the tools directory for the VSVars.bat command line init
-                //If this is to work with Whidbey or 2002 we should make it agnostic and find a way to get this from
-                //the app object in the DTE. 
-                RegistryKey rk = Registry.LocalMachine.OpenSubKey("SOFTWARE\\Microsoft\\VisualStudio\\8.0");
-                string installDir = (String)rk.GetValue("InstallDir");
-                installDir = installDir.Substring(0, installDir.Length - 5);
-                installDir = installDir + "\\tools\\";
-
                 // Create cmd.exe, turning off the window and redirecting I/O to us
                 ProcessStartInfo info = new ProcessStartInfo("cmd.exe");
 
-                //TODO: make this just the default option for an arguements option
-                string argument = "/k \"\"" + installDir + "vsvars32.bat\"";
+                // Everything after /k is wrapped in one pair of quotes, which cmd strips:
+                // the opening quote sits right after /k and the closing one is supplied by
+                // the trailing "set /p" segment below.
+                List<string> segments = new List<string>();
+
+                string vsVarsBatch = FindVsVarsBatch();
+                if (vsVarsBatch != null)
+                {
+                    segments.Add("\"" + vsVarsBatch + "\"");
+                }
+
                 if (!string.IsNullOrEmpty(startingDirectory) && System.IO.Directory.Exists(startingDirectory))
                 {
-                    argument += " & pushd \"" + startingDirectory + "\"";
+                    segments.Add("pushd \"" + startingDirectory + "\"");
                 }
+
                 // Consume the stray UTF-8 BOM that .NET flushes onto cmd.exe's stdin at
                 // Process.Start: this in-line "set /p" silently reads that first line (the
                 // primer below completes it with a newline), so the BOM never corrupts the
                 // user's first real command - and, unlike a separate primer command, it
                 // produces no extra prompt.
-                argument += " & set /p _grdjunk=\"";
-                info.Arguments = argument;
+                segments.Add("set /p _grdjunk=");
+
+                info.Arguments = "/k \"" + string.Join(" & ", segments.ToArray()) + "\"";
 
 
                 info.CreateNoWindow = true;
@@ -224,6 +332,208 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
             }
         }
 
+        #region Interrupting a running command
+
+        // cmd.exe is started with CreateNoWindow, which still gives it a real (invisible)
+        // console. Visual Studio is a GUI process with no console of its own, so it can
+        // attach to that console and raise Ctrl+C there - the only way to interrupt a
+        // running command without killing the shell and losing the session's environment
+        // and working directory. The event reaches every process on the console including
+        // ourselves, hence the null handler that makes this process ignore it.
+        private const uint CTRL_C_EVENT = 0;
+
+        private delegate bool ConsoleCtrlDelegate(uint ctrlType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeConsole();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handlerRoutine, bool add);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+
+        private const uint TH32CS_SNAPPROCESS = 2;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        /// <summary>
+        /// Returns the ids of every process descending from the given one. .NET 2.0 has no
+        /// Process.Parent, so walk a toolhelp snapshot: collect child-of relations, then
+        /// expand transitively because cmd.exe often spawns through intermediaries.
+        /// </summary>
+        private static List<int> GetDescendantProcessIds(int rootId)
+        {
+            List<int> descendants = new List<int>();
+            List<int> ids = new List<int>();
+            List<int> parents = new List<int>();
+
+            IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) { return descendants; }
+            try
+            {
+                PROCESSENTRY32 entry = new PROCESSENTRY32();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (!Process32First(snapshot, ref entry)) { return descendants; }
+                do
+                {
+                    // conhost.exe is a child of the console owner, not something the user
+                    // ran: counting it would make an idle prompt look busy, and killing it
+                    // would tear down the console the shell is attached to.
+                    if (!string.Equals(entry.szExeFile, "conhost.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ids.Add((int)entry.th32ProcessID);
+                        parents.Add((int)entry.th32ParentProcessID);
+                    }
+                }
+                while (Process32Next(snapshot, ref entry));
+            }
+            finally
+            {
+                CloseHandle(snapshot);
+            }
+
+            descendants.Add(rootId);
+            // Repeat until nothing new turns up: each pass picks up one more generation.
+            bool grew = true;
+            while (grew)
+            {
+                grew = false;
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    if (descendants.Contains(parents[i]) && !descendants.Contains(ids[i]))
+                    {
+                        descendants.Add(ids[i]);
+                        grew = true;
+                    }
+                }
+            }
+            descendants.Remove(rootId);
+            return descendants;
+        }
+
+        /// <summary>
+        /// Stops whatever command is running in the shell while keeping cmd.exe - and with
+        /// it the session's environment, history and working directory - alive. Tries the
+        /// polite console Ctrl+C first so the program can clean up after itself, and
+        /// terminates any child that ignores it.
+        /// </summary>
+        /// <returns>True if something was actually running and has been stopped.</returns>
+        public bool StopRunningCommand()
+        {
+            Process process;
+            lock (this.syncObject)
+            {
+                process = this.shellProcess;
+            }
+            if (process == null) { return false; }
+
+            int shellId;
+            try
+            {
+                if (process.HasExited) { return false; }
+                shellId = process.Id;
+            }
+            catch (InvalidOperationException) { return false; }
+
+            List<int> children = GetDescendantProcessIds(shellId);
+            if (children.Count == 0)
+            {
+                // Nothing but the prompt - nothing to interrupt.
+                return false;
+            }
+
+            this.SendInterrupt();
+
+            // Give the console event a chance to be honoured before forcing the issue.
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                if (GetDescendantProcessIds(shellId).Count == 0) { return true; }
+                Thread.Sleep(150);
+            }
+
+            List<int> survivors = GetDescendantProcessIds(shellId);
+            for (int i = 0; i < survivors.Count; i++)
+            {
+                try
+                {
+                    Process child = Process.GetProcessById(survivors[i]);
+                    child.Kill();
+                    child.Close();
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (NotSupportedException) { }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Raises Ctrl+C on the hosted shell's console, interrupting whatever command is
+        /// running while leaving cmd.exe itself alive. Does nothing if the shell is gone
+        /// or this process cannot attach to its console.
+        /// </summary>
+        public void SendInterrupt()
+        {
+            Process process;
+            lock (this.syncObject)
+            {
+                process = this.shellProcess;
+            }
+            if (process == null) { return; }
+            try
+            {
+                if (process.HasExited) { return; }
+            }
+            catch (InvalidOperationException) { return; }
+
+            if (!AttachConsole((uint)process.Id)) { return; }
+            try
+            {
+                SetConsoleCtrlHandler(null, true);
+                GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                // Give the console a moment to deliver the event before detaching.
+                Thread.Sleep(50);
+            }
+            finally
+            {
+                FreeConsole();
+                SetConsoleCtrlHandler(null, false);
+            }
+        }
+
+        #endregion
+
         /// <summary>
         /// This method is called when shell has exited and it should be restarted
         /// </summary>
@@ -246,12 +556,32 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
         /// <remarks>This way depends on the shell prompt being set as default.</remarks>
         public string GetCurrentWorkingDirectory(string currentLine)
         {
-            if (currentLine == null)
+            // Must never throw: this runs on the UI thread from the Tab-completion path,
+            // where an exception surfaces as an unhandled WinForms dialog inside Visual
+            // Studio. The line is only a *guess* at the prompt - it is whatever was last
+            // appended, which is not a prompt at all while a command is still streaming
+            // output ("Reply from ..."), right after cls, or with a custom PROMPT that has
+            // no '>'. In those cases fall back to the last directory that did parse.
+            if (currentLine != null)
             {
-                throw new ArgumentNullException("currentLine");
+                int promptEnd = currentLine.IndexOf('>');
+                if (promptEnd > 0)
+                {
+                    string candidate = currentLine.Substring(0, promptEnd);
+                    try
+                    {
+                        if (Directory.Exists(candidate))
+                        {
+                            this.lastKnownDirectory = candidate;
+                            return candidate;
+                        }
+                    }
+                    catch (ArgumentException) { }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
             }
-            currentLine = currentLine.Substring(0, currentLine.IndexOf(@">"));
-            return currentLine;
+            return this.lastKnownDirectory;
         }
 
         #endregion
@@ -270,6 +600,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
             {
                 shellProcess.EnableRaisingEvents = false;
                 shellProcess.Kill();
+            }
+            if (this.commandBatchPath != null)
+            {
+                try { File.Delete(this.commandBatchPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                this.commandBatchPath = null;
             }
         }
 
@@ -304,7 +641,11 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                     s = s.Replace("\r", "");
                     s = s.Replace("\n", "\r\n");
 
-                    this.shellUI.WriteLine(s);
+                    // Write, not WriteLine: this is a raw chunk of a byte stream, not a
+                    // line. Reads end wherever the 1024-byte buffer fills, so appending a
+                    // newline here chopped every stderr message longer than one buffer
+                    // into ragged lines.
+                    this.shellUI.Write(s);
 
                     // Start another read
                     ErrorBeginRead();
@@ -332,15 +673,24 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                     s = s.Replace("\r", "");
                     s = s.Replace("\n", "\r\n");
 
+                    // cmd echoes back every command it reads from the pipe. Strip that echo
+                    // by prefix rather than comparing the whole read: a read ends wherever
+                    // the buffer fills, so the echo often arrives glued to the first lines
+                    // of real output, and an equality test would then show the command
+                    // twice. Matters more now that a non-ASCII command goes out as a long
+                    // "call <temp batch>" line the user should never see.
                     if (lastCommand != null)
                     {
-                        lastCommand += "\r\n";
+                        if (s.StartsWith(lastCommand, StringComparison.Ordinal))
+                        {
+                            s = s.Substring(lastCommand.Length);
+                        }
+                        lastCommand = null;
                     }
 
-                    if (!s.Equals(lastCommand))
+                    if (s.Length > 0)
                     {
                         this.shellUI.Write(s);
-                        lastCommand = null;
                     }
 
                     // Start another read

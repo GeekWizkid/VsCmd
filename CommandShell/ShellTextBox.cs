@@ -217,9 +217,15 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         private void SetupContextMenu()
         {
             // Create the context menu
+            // Copy deliberately carries no Shortcut: WinForms dispatches menu shortcuts
+            // from ProcessCmdKey, which runs *before* KeyDown, so registering Ctrl+C here
+            // would swallow the key and the KeyDown handler could never tell "copy the
+            // selection" apart from "interrupt the running command". The accelerator text
+            // after the tab keeps the hint visible; the key itself is handled in
+            // CtrlKeyDownHandling.
             ContextMenu menu = new ContextMenu(new MenuItem[] {
                 new MenuItem(Strings.ContextMenu_Cut, new EventHandler(this.CutText), Shortcut.CtrlX),
-                new MenuItem(Strings.ContextMenu_Copy, new EventHandler(this.CopyText), Shortcut.CtrlC),
+                new MenuItem(Strings.ContextMenu_Copy + "\tCtrl+C", new EventHandler(this.CopyText)),
                 new MenuItem(Strings.ContextMenu_Paste, new EventHandler(this.PasteText), Shortcut.CtrlV),
                 new MenuItem(Strings.ContextMenu_Delete, new EventHandler(this.DeleteSelection), Shortcut.Del),
                 new MenuItem(Strings.ContextMenu_Options, new EventHandler(
@@ -227,13 +233,43 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                          extensibilityObject.ExecuteCommand("Tools.Options", String.Empty);
                     })),
                 new MenuItem(Strings.ContextMenu_Seperator), // Used as seperator
+                new MenuItem("Stop Running Command\tCtrl+Break", new EventHandler(this.StopRunningCommand)),
                 new MenuItem(Strings.ContextMenu_Restart, new EventHandler(this.RestartShell))});
             menu.Popup += new EventHandler(CheckContextMenuEntries);
             menu.Collapse += new EventHandler(delegate(object o, EventArgs e)
             {
+                this.contextMenuVisible = false;
                 this.Cursor = Cursors.IBeam;
             });
             this.ContextMenu = menu;
+        }
+
+        private const int WM_SETCURSOR = 0x0020;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetCursor(IntPtr handle);
+
+        /// <summary>
+        /// True while the context menu is on screen; see WndProc.
+        /// </summary>
+        private bool contextMenuVisible;
+
+        /// <summary>
+        /// Keeps the arrow cursor while the context menu is open. The native RichEdit
+        /// window answers WM_SETCURSOR by re-selecting the text caret, which silently
+        /// undoes both Control.Cursor and Cursor.Current, so the caret stayed on screen
+        /// over the menu. Handling the message here - and reporting it as handled - is
+        /// what actually makes the arrow stick.
+        /// </summary>
+        protected override void WndProc(ref Message m)
+        {
+            if (this.contextMenuVisible && m.Msg == WM_SETCURSOR)
+            {
+                SetCursor(Cursors.Default.Handle);
+                m.Result = (IntPtr)1;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         /// <summary>
@@ -383,6 +419,10 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         void CheckContextMenuEntries(object sender, EventArgs e)
         {
             this.Cursor = Cursors.Default;
+            // Assigning Cursor is not enough on its own - the native RichEdit re-asserts
+            // the text caret on every WM_SETCURSOR - so also let WndProc answer that
+            // message for as long as the menu is up.
+            this.contextMenuVisible = true;
             this.ContextMenu.MenuItems[0].Enabled = (this.SelectionStart >= this.CurrentCommandStartIndex) &&
                 this.SelectionLength > 0;
             this.ContextMenu.MenuItems[1].Enabled = this.SelectionLength > 0;
@@ -863,8 +903,14 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 				if (Properties.Settings.Default.VisualStudioFileCommands.Contains(
                         command.TrimStart(this.shellHost.VisualStudioCommandEscapeCharacter)))
 				{
-					argument = Path.Combine(this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine),argument);
-					return command + " \""+ argument +"\"" ;
+                    // Without a working directory the argument cannot be made absolute;
+                    // pass the command through untouched rather than throwing.
+                    string workingDirectory = this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine);
+                    if (workingDirectory != null)
+                    {
+                        argument = Path.Combine(workingDirectory, argument);
+                        return command + " \"" + argument + "\"";
+                    }
 				}
 			}
 			
@@ -902,8 +948,16 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         /// </summary>
         /// <param name="sender"></param>
         /// <param name="e"></param>
+        /// <remarks>
+        /// Nothing may escape from here. Key handling reaches into the file system, the
+        /// hosted shell and Visual Studio's own automation objects, and this runs on the
+        /// IDE's UI thread - an unhandled exception would close Visual Studio itself,
+        /// losing the user's work. A dropped keystroke is the lesser evil.
+        /// </remarks>
         void HandleKeyDown(object sender, KeyEventArgs e)
         {
+            try
+            {
             lock (this)
             {
                 if (!commandBrowser.Visible && isApplicationRunning)
@@ -914,20 +968,25 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                     }
                     return;
                 }
-                
+
                 e.Handled = true;
-                
+
                 // Handling keys for both command browser and shell text box.
                 this.NavKeyDownHandling(sender, e);
 
                 if (commandBrowser.Visible)
                     this.CommandBrowserKeyDownHandling(sender, e);
-                else 
+                else
                 {
                     this.AutoCompleteKeyDownHandling(sender, e);
                     this.CtrlKeyDownHandling(sender, e);
                 }
-                
+
+            }
+            }
+            catch (Exception)
+            {
+                e.Handled = true;
             }
 		}
 
@@ -1043,16 +1102,39 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                     e.Handled = true;
                     break;
                 case Keys.Tab:
-                    CycleAutoComplete(true);
-                    this.inAutoCompleteCycle = true;
+                    // Only stay in the cycle if a list was actually built, otherwise the
+                    // next Tab would skip building one and walk a list that is not there.
+                    this.inAutoCompleteCycle = CycleAutoComplete(true);
                     e.Handled = true;
                     break;
                 case Keys.Tab | Keys.Shift:
-                    CycleAutoComplete(false);
-                    this.inAutoCompleteCycle = true;
+                    this.inAutoCompleteCycle = CycleAutoComplete(false);
                     e.Handled = true;
                     break;
             };
+        }
+
+        /// <summary>
+        /// Interrupts the running command, when the hosted shell supports it. Deliberately
+        /// a cast rather than an IShellHost member: the interface is shared with the
+        /// prebuilt PowerShellHost assembly, which would no longer implement it.
+        /// </summary>
+        private void SendInterruptToShell()
+        {
+            Hosts.CommandShellHost commandShell = this.shellHost as Hosts.CommandShellHost;
+            if (commandShell != null)
+            {
+                commandShell.StopRunningCommand();
+            }
+        }
+
+        /// <summary>
+        /// Context menu entry for interrupting the running command - the same action as
+        /// Ctrl+C on an empty selection, reachable without relying on key routing.
+        /// </summary>
+        private void StopRunningCommand(object sender, EventArgs e)
+        {
+            this.SendInterruptToShell();
         }
 
         private void CtrlKeyDownHandling(object sender, KeyEventArgs e)
@@ -1060,7 +1142,22 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             switch (e.KeyData)
             {
                 case Keys.C | Keys.Control:
-                    this.CopyText(null, null);
+                    // Copy stays the behaviour whenever there is a selection; only the
+                    // otherwise-dead case (Ctrl+C with nothing selected, which used to do
+                    // nothing at all) interrupts the running command. This is what
+                    // Windows Terminal and the VS Code terminal do.
+                    if (this.SelectionLength > 0)
+                    {
+                        this.CopyText(null, null);
+                    }
+                    else
+                    {
+                        this.SendInterruptToShell();
+                    }
+                    break;
+
+                case Keys.Cancel | Keys.Control:
+                    this.SendInterruptToShell();
                     break;
 
                 case Keys.X | Keys.Control:
@@ -1091,6 +1188,8 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         /// <param name="e"></param>
         private void HandleKeyPressEvent(object sender, KeyPressEventArgs e)
         {
+            try
+            {
             if (this.SelectionStart >= this.CurrentCommandStartIndex &&
                 (!this.isApplicationRunning || this.inReadLine))
             {
@@ -1122,6 +1221,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                         this.CloseCommandBrowser();
                     }
                 }
+            }
+            }
+            catch (Exception)
+            {
+                // See HandleKeyDown: an exception reaching Visual Studio's UI thread from
+                // an add-in closes the IDE.
+                e.Handled = true;
             }
 
         }
@@ -1199,10 +1305,35 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 		#region Methods - AutoComplete and History management
 
 		/// <summary>
-		/// Gets the next or previous entry from the auto complete list  
+		/// Gets the next or previous entry from the auto complete list
 		/// </summary>
 		/// <param name="forward">True if the next entry should be retrieved</param>
-        private void CycleAutoComplete(bool forward)
+        /// <returns>
+        /// True if a completion list is now available to cycle through. The caller must
+        /// not mark the cycle as active otherwise: the list would still be missing on the
+        /// next Tab, and walking it would throw.
+        /// </returns>
+        /// <remarks>
+        /// Completion walks the file system with text scraped off the console, so a
+        /// mistyped path ("cd nosuch\x"), a redirection character ("echo a&gt;b") or a
+        /// directory that vanished under us can all throw. This runs on the UI thread of
+        /// Visual Studio's own process, where anything that escapes takes the IDE down,
+        /// so every failure is swallowed and Tab simply does nothing.
+        /// </remarks>
+        private bool CycleAutoComplete(bool forward)
+        {
+            try
+            {
+                this.CycleAutoCompleteCore(forward);
+                return this.autoList != null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private void CycleAutoCompleteCore(bool forward)
 		{
 			bool isCDCase = false;
 
@@ -1276,6 +1407,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                 */
             }
 
+            // The list is only built when a cycle starts; if that attempt failed there is
+            // nothing to walk through.
+            if (autoList == null)
+            {
+                return;
+            }
+
             string last = autoList.GetEntry(forward);
 
             if (!String.IsNullOrEmpty(last))
@@ -1328,13 +1466,22 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                     /// If directory is null, it means it is already rooted
                     if (directory != null)
                     {
+                        // The working directory is only a guess parsed off the prompt and
+                        // may be unavailable (see CommandShellHost.GetCurrentWorkingDirectory);
+                        // without it a relative argument cannot be resolved, so give up
+                        // rather than feed null to Path.Combine, which throws.
+                        string workingDirectory = this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine);
+                        if (workingDirectory == null)
+                        {
+                            return null;
+                        }
                         if (directory.StartsWith(@"\"))
                         {
-                            directory = Path.Combine(Path.GetPathRoot(this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine)), directory);
+                            directory = Path.Combine(Path.GetPathRoot(workingDirectory), directory);
                         }
                         else
                         {
-                            directory = Path.Combine(this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine), directory);
+                            directory = Path.Combine(workingDirectory, directory);
                         }
                     }
                     else
@@ -1342,7 +1489,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                         directory = argument;
                     }
                     argument = Path.GetFileName(argument);
-                    
+
                 }
             }
             return directory;
