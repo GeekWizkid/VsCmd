@@ -1,0 +1,80 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 9.00
+# Visual Studio 2005
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VSCmdShell2005", "CommandShell\VSCmdShell2005.csproj", "{72A20F20-8221-47F6-97BC-C82F67045637}"
+	ProjectSection(ProjectDependencies) = postProject
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673} = {75EBE6CF-6764-44E5-91DF-4ACB75CC4673}
+	EndProjectSection
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "UnitTests", "UnitTests\UnitTests.csproj", "{7EAD1515-D107-47A3-88C0-D66AEA73FE91}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Interfaces", "Interfaces\Interfaces.csproj", "{DB789B93-BD82-4EE5-B8C1-8734946D3640}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PowerShellHost", "PowerShellHost\PowerShellHost.csproj", "{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}"
+EndProject
+Global
+	GlobalSection(TeamFoundationVersionControl) = preSolution
+		SccNumberOfProjects = 4
+		SccEnterpriseProvider = {4CA58AB2-18FA-4F8D-95D4-32DDF27D184C}
+		SccTeamFoundationServer = https://tfs01.codeplex.com/
+		SccProjectUniqueName0 = CommandShell\\VSCmdShell2005.csproj
+		SccProjectName0 = CommandShell
+		SccAuxPath0 = https://tfs01.codeplex.com
+		SccLocalPath0 = CommandShell
+		SccProvider0 = {4CA58AB2-18FA-4F8D-95D4-32DDF27D184C}
+		SccProjectUniqueName1 = UnitTests\\UnitTests.csproj
+		SccProjectName1 = UnitTests
+		SccAuxPath1 = https://tfs01.codeplex.com
+		SccLocalPath1 = UnitTests
+		SccProvider1 = {4CA58AB2-18FA-4F8D-95D4-32DDF27D184C}
+		SccProjectUniqueName2 = Interfaces\\Interfaces.csproj
+		SccProjectName2 = Interfaces
+		SccAuxPath2 = https://tfs01.codeplex.com
+		SccLocalPath2 = Interfaces
+		SccProvider2 = {4CA58AB2-18FA-4F8D-95D4-32DDF27D184C}
+		SccProjectUniqueName3 = PowerShellHost\\PowerShellHost.csproj
+		SccProjectName3 = PowerShellHost
+		SccAuxPath3 = https://tfs01.codeplex.com
+		SccLocalPath3 = PowerShellHost
+		SccProvider3 = {4CA58AB2-18FA-4F8D-95D4-32DDF27D184C}
+	EndGlobalSection
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Debug-Test|Any CPU = Debug-Test|Any CPU
+		FxCop-Release|Any CPU = FxCop-Release|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Debug-Test|Any CPU.ActiveCfg = Debug-Test|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Debug-Test|Any CPU.Build.0 = Debug-Test|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.FxCop-Release|Any CPU.ActiveCfg = FxCop-Release|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.FxCop-Release|Any CPU.Build.0 = FxCop-Release|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{72A20F20-8221-47F6-97BC-C82F67045637}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7EAD1515-D107-47A3-88C0-D66AEA73FE91}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7EAD1515-D107-47A3-88C0-D66AEA73FE91}.Debug-Test|Any CPU.ActiveCfg = Debug-Test|Any CPU
+		{7EAD1515-D107-47A3-88C0-D66AEA73FE91}.Debug-Test|Any CPU.Build.0 = Debug-Test|Any CPU
+		{7EAD1515-D107-47A3-88C0-D66AEA73FE91}.FxCop-Release|Any CPU.ActiveCfg = FxCop-Release|Any CPU
+		{7EAD1515-D107-47A3-88C0-D66AEA73FE91}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Debug-Test|Any CPU.ActiveCfg = Debug-Test|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Debug-Test|Any CPU.Build.0 = Debug-Test|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.FxCop-Release|Any CPU.ActiveCfg = FxCop-Release|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.FxCop-Release|Any CPU.Build.0 = FxCop-Release|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DB789B93-BD82-4EE5-B8C1-8734946D3640}.Release|Any CPU.Build.0 = Release|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.Debug-Test|Any CPU.ActiveCfg = Debug-Test|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.Debug-Test|Any CPU.Build.0 = Debug-Test|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.FxCop-Release|Any CPU.ActiveCfg = FxCop-Release|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.FxCop-Release|Any CPU.Build.0 = FxCop-Release|Any CPU
+		{75EBE6CF-6764-44E5-91DF-4ACB75CC4673}.Release|Any CPU.ActiveCfg = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
