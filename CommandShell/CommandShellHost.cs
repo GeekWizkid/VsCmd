@@ -170,6 +170,19 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 info.UseShellExecute = false;
                 info.StandardOutputEncoding = GetCmdEncoding();
                 info.StandardErrorEncoding = GetCmdEncoding();
+
+                // Our stdout/stderr are redirected pipes, so console tools normally turn
+                // colour OFF (isatty() is false). Force the common ones back on for this
+                // cmd session only: CLICOLOR_FORCE / FORCE_COLOR are honoured by many
+                // tools, and the GIT_CONFIG_* trio injects "color.ui=always" for git
+                // (2.31+) without touching the user's global config. ShellTextBox renders
+                // the resulting ANSI escape sequences as colour.
+                info.EnvironmentVariables["CLICOLOR_FORCE"] = "1";
+                info.EnvironmentVariables["FORCE_COLOR"] = "1";
+                info.EnvironmentVariables["GIT_CONFIG_COUNT"] = "1";
+                info.EnvironmentVariables["GIT_CONFIG_KEY_0"] = "color.ui";
+                info.EnvironmentVariables["GIT_CONFIG_VALUE_0"] = "always";
+
                 this.shellProcess = System.Diagnostics.Process.Start(info);
 
                 // .NET flushes a UTF-8 BOM onto cmd.exe's stdin at Process.Start (under the

@@ -253,6 +253,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                         this.shellHost = null;
                     }
                     this.Clear();
+                    this.ResetAnsiState();
                     this.history.Clear();
                     this.history.ResetList();
                     this.StartShell();
@@ -514,8 +515,8 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                 {
                     if (this.ClientSize.Width > 0 && this.ClientSize.Height > 0)
                     {
-                        this.AppendText(text);
-                        UpdateLastLine(text);
+                        string plain = this.AppendAnsiText(text);
+                        UpdateLastLine(plain);
                     }
                     else
                     {
@@ -547,12 +548,269 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             if (this.Size.Width > 0 && this.Size.Height > 0 && buffer.Length > 0)
             {
                 string text = buffer.ToString();
-                this.AppendText(text);
-                this.UpdateLastLine(text);
+                string plain = this.AppendAnsiText(text);
+                this.UpdateLastLine(plain);
 
                 // Clear the buffer
                 buffer.Remove(0, buffer.Length);
             }
+        }
+
+        #endregion
+
+        #region ANSI colour rendering
+
+        // A running cmd.exe writes to a redirected pipe, so console tools normally
+        // turn colour OFF. CommandShellHost forces the common ones back on; this small
+        // SGR interpreter turns their escape sequences into RichTextBox colour / bold /
+        // underline and silently drops the non-colour sequences (cursor moves, erases)
+        // so they never show up as literal "?[32m" garbage. Parser state lives in
+        // fields, so a sequence split across two reads is still handled correctly.
+
+        private enum AnsiState { Text, Esc, Csi, Osc, OscEsc }
+        private AnsiState ansiState = AnsiState.Text;
+        private readonly StringBuilder ansiSeq = new StringBuilder();
+        private Nullable<Color> ansiFore;
+        private Nullable<Color> ansiBack;
+        private int ansiForeBase = -1;
+        private bool ansiBold;
+        private bool ansiUnderline;
+        private bool ansiReverse;
+
+        private static readonly Color[] AnsiPalette = new Color[]
+        {
+            Color.FromArgb(0, 0, 0),       Color.FromArgb(205, 0, 0),
+            Color.FromArgb(0, 205, 0),     Color.FromArgb(205, 205, 0),
+            Color.FromArgb(0, 0, 238),     Color.FromArgb(205, 0, 205),
+            Color.FromArgb(0, 205, 205),   Color.FromArgb(229, 229, 229),
+            Color.FromArgb(127, 127, 127), Color.FromArgb(255, 0, 0),
+            Color.FromArgb(0, 255, 0),     Color.FromArgb(255, 255, 0),
+            Color.FromArgb(92, 92, 255),   Color.FromArgb(255, 0, 255),
+            Color.FromArgb(0, 255, 255),   Color.FromArgb(255, 255, 255)
+        };
+
+        private void ResetAnsiState()
+        {
+            ansiState = AnsiState.Text;
+            ansiSeq.Length = 0;
+            ansiFore = null;
+            ansiBack = null;
+            ansiForeBase = -1;
+            ansiBold = false;
+            ansiUnderline = false;
+            ansiReverse = false;
+        }
+
+        /// <summary>
+        /// Appends text that may contain ANSI escape sequences: SGR sequences are
+        /// rendered as colour, everything else is swallowed. Returns the plain text
+        /// (escape codes removed) that was actually appended, for the caller's
+        /// current-directory bookkeeping.
+        /// </summary>
+        private string AppendAnsiText(string text)
+        {
+            StringBuilder run = new StringBuilder(text.Length);
+            StringBuilder plain = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                switch (ansiState)
+                {
+                    case AnsiState.Text:
+                        if (c == '\x1b')
+                        {
+                            ansiState = AnsiState.Esc;
+                        }
+                        else
+                        {
+                            run.Append(c);
+                            plain.Append(c);
+                        }
+                        break;
+
+                    case AnsiState.Esc:
+                        if (c == '[') { ansiSeq.Length = 0; ansiState = AnsiState.Csi; }
+                        else if (c == ']') { ansiSeq.Length = 0; ansiState = AnsiState.Osc; }
+                        else { ansiState = AnsiState.Text; }
+                        break;
+
+                    case AnsiState.Csi:
+                        if (c >= '\x40' && c <= '\x7e')
+                        {
+                            if (c == 'm')
+                            {
+                                FlushRun(run);
+                                ApplySgr(ansiSeq.ToString());
+                            }
+                            ansiSeq.Length = 0;
+                            ansiState = AnsiState.Text;
+                        }
+                        else
+                        {
+                            ansiSeq.Append(c);
+                        }
+                        break;
+
+                    case AnsiState.Osc:
+                        if (c == '\x07') { ansiState = AnsiState.Text; }
+                        else if (c == '\x1b') { ansiState = AnsiState.OscEsc; }
+                        break;
+
+                    case AnsiState.OscEsc:
+                        ansiState = (c == '\\') ? AnsiState.Text : AnsiState.Osc;
+                        break;
+                }
+            }
+            FlushRun(run);
+            return plain.ToString();
+        }
+
+        private void FlushRun(StringBuilder run)
+        {
+            if (run.Length == 0) return;
+            AppendColouredRun(run.ToString());
+            run.Length = 0;
+        }
+
+        private void AppendColouredRun(string s)
+        {
+            Color fore;
+            if (ansiForeBase >= 0 && ansiBold) { fore = AnsiPalette[ansiForeBase + 8]; }
+            else if (ansiFore.HasValue) { fore = ansiFore.Value; }
+            else { fore = this.ForeColor; }
+
+            Color back = ansiBack.HasValue ? ansiBack.Value : this.BackColor;
+
+            if (ansiReverse)
+            {
+                Color tmp = fore; fore = back; back = tmp;
+            }
+
+            int start = this.TextLength;
+            this.AppendText(s);
+            int len = this.TextLength - start;
+            if (len <= 0) return;
+
+            this.Select(start, len);
+            this.SelectionColor = fore;
+            this.SelectionBackColor = back;
+
+            FontStyle style = FontStyle.Regular;
+            if (ansiBold) { style = style | FontStyle.Bold; }
+            if (ansiUnderline) { style = style | FontStyle.Underline; }
+            if (style == FontStyle.Regular)
+            {
+                this.SelectionFont = this.Font;
+            }
+            else
+            {
+                using (Font styled = new Font(this.Font, style))
+                {
+                    this.SelectionFont = styled;
+                }
+            }
+
+            this.Select(this.TextLength, 0);
+            this.SelectionColor = this.ForeColor;
+            this.SelectionBackColor = this.BackColor;
+            this.SelectionFont = this.Font;
+        }
+
+        private void ApplySgr(string paramString)
+        {
+            if (paramString.Length == 0) { paramString = "0"; }
+            string[] parts = paramString.Split(';');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int code;
+                if (!int.TryParse(parts[i], out code)) { continue; }
+                switch (code)
+                {
+                    case 0:
+                        ansiFore = null; ansiBack = null; ansiForeBase = -1;
+                        ansiBold = false; ansiUnderline = false; ansiReverse = false;
+                        break;
+                    case 1: ansiBold = true; break;
+                    case 22: ansiBold = false; break;
+                    case 4: ansiUnderline = true; break;
+                    case 24: ansiUnderline = false; break;
+                    case 7: ansiReverse = true; break;
+                    case 27: ansiReverse = false; break;
+                    case 39: ansiFore = null; ansiForeBase = -1; break;
+                    case 49: ansiBack = null; break;
+                    case 38:
+                        {
+                            Color fc;
+                            if (TryReadExtended(parts, ref i, out fc)) { ansiFore = fc; ansiForeBase = -1; }
+                        }
+                        break;
+                    case 48:
+                        {
+                            Color bc;
+                            if (TryReadExtended(parts, ref i, out bc)) { ansiBack = bc; }
+                        }
+                        break;
+                    default:
+                        if (code >= 30 && code <= 37) { ansiForeBase = code - 30; ansiFore = AnsiPalette[code - 30]; }
+                        else if (code >= 90 && code <= 97) { ansiForeBase = -1; ansiFore = AnsiPalette[code - 90 + 8]; }
+                        else if (code >= 40 && code <= 47) { ansiBack = AnsiPalette[code - 40]; }
+                        else if (code >= 100 && code <= 107) { ansiBack = AnsiPalette[code - 100 + 8]; }
+                        break;
+                }
+            }
+        }
+
+        private static bool TryReadExtended(string[] parts, ref int i, out Color color)
+        {
+            color = Color.Black;
+            if (i + 1 >= parts.Length) { return false; }
+            string mode = parts[i + 1];
+            if (mode == "5")
+            {
+                int n;
+                if (i + 2 >= parts.Length || !int.TryParse(parts[i + 2], out n)) { return false; }
+                i += 2;
+                color = Xterm256(n);
+                return true;
+            }
+            if (mode == "2")
+            {
+                int r, g, b;
+                if (i + 4 >= parts.Length ||
+                    !int.TryParse(parts[i + 2], out r) ||
+                    !int.TryParse(parts[i + 3], out g) ||
+                    !int.TryParse(parts[i + 4], out b)) { return false; }
+                i += 4;
+                color = Color.FromArgb(ClampByte(r), ClampByte(g), ClampByte(b));
+                return true;
+            }
+            return false;
+        }
+
+        private static int ClampByte(int v)
+        {
+            if (v < 0) { return 0; }
+            if (v > 255) { return 255; }
+            return v;
+        }
+
+        private static Color Xterm256(int n)
+        {
+            if (n < 0) { n = 0; }
+            if (n > 255) { n = 255; }
+            if (n < 16) { return AnsiPalette[n]; }
+            if (n >= 232)
+            {
+                int grey = 8 + (n - 232) * 10;
+                return Color.FromArgb(grey, grey, grey);
+            }
+            int idx = n - 16;
+            int[] steps = new int[] { 0, 95, 135, 175, 215, 255 };
+            int r = idx / 36;
+            int rem = idx % 36;
+            int g = rem / 6;
+            int b = rem % 6;
+            return Color.FromArgb(steps[r], steps[g], steps[b]);
         }
 
         #endregion
@@ -865,6 +1123,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             } else if (command.Trim().Equals("cls", StringComparison.InvariantCultureIgnoreCase)) {
                 /// Handle "cls" command specially
                 this.Clear();
+                this.ResetAnsiState();
                 this.shellHost.ExecuteCommand(String.Empty);
             }
             else if (command.StartsWith(shellHost.VisualStudioCommandEscapeCharacter.ToString()))
