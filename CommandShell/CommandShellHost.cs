@@ -37,6 +37,17 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
         private byte[] outputBuffer = new byte[1024];
 
         /// <summary>
+        /// Stateful decoders for the redirected output/error streams. Unlike calling
+        /// Encoding.GetString on each 1024-byte chunk, a stateful Decoder holds back the
+        /// trailing bytes of a multi-byte character that lands on a read boundary and
+        /// completes it on the next chunk - so UTF-8 box-drawing glyphs (tree.exe) and
+        /// DBCS text no longer break into a replacement character mid-stream.
+        /// </summary>
+        private Decoder outputDecoder;
+
+        private Decoder errorDecoder;
+
+        /// <summary>
         /// Shell UI interface object
         /// </summary>
         private IShellUI shellUI;
@@ -185,6 +196,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
 
                 this.shellProcess = System.Diagnostics.Process.Start(info);
 
+                // Fresh stateful decoders for this process's redirected streams (see the
+                // field comment): they carry an unfinished multi-byte character across a
+                // read boundary instead of emitting a replacement character for it.
+                Encoding streamEncoding = GetCmdEncoding();
+                this.outputDecoder = streamEncoding.GetDecoder();
+                this.errorDecoder = streamEncoding.GetDecoder();
+
                 // .NET flushes a UTF-8 BOM onto cmd.exe's stdin at Process.Start (under the
                 // Windows UTF-8 beta Console.InputEncoding is UTF-8 *with* a BOM and cannot be
                 // changed in this console-less process). Send a newline so the in-line
@@ -279,7 +297,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 int cb = this.shellProcess.StandardError.BaseStream.EndRead(result);
                 if (cb > 0)
                 {
-                    string s = this.shellProcess.StandardError.CurrentEncoding.GetString(errorBuffer, 0, cb);
+                    string s = DecodeChunk(this.errorDecoder, errorBuffer, cb);
 
                     // prepare for ipconfig.exe and so on.
                     s = s.Replace("\r\n", "\n");
@@ -307,7 +325,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 int cb = this.shellProcess.StandardOutput.BaseStream.EndRead(result);
                 if (cb > 0)
                 {
-                    string s = this.shellProcess.StandardOutput.CurrentEncoding.GetString(outputBuffer, 0, cb);
+                    string s = DecodeChunk(this.outputDecoder, outputBuffer, cb);
 
                     // prepare for ipconfig.exe and so on.
                     s = s.Replace("\r\n", "\n");
@@ -333,6 +351,19 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
             {
                 Monitor.Exit(this.syncObject);
             }
+        }
+
+        /// <summary>
+        /// Decodes a chunk of raw bytes through a stateful Decoder, so a multi-byte
+        /// character split across two reads is finished on the next chunk rather than
+        /// turned into a replacement character. For every encoding used here the char
+        /// count never exceeds the byte count, so the buffer is generously sized.
+        /// </summary>
+        private static string DecodeChunk(Decoder decoder, byte[] bytes, int count)
+        {
+            char[] chars = new char[count + 4];
+            int produced = decoder.GetChars(bytes, 0, count, chars, 0);
+            return new string(chars, 0, produced);
         }
         #endregion
     }
