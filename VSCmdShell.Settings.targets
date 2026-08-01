@@ -38,9 +38,14 @@ Copyright (C) Microsoft Corporation. All rights reserved.
       <FxCopLogFile>$(ProjectDir)$(OutputPath)$(TargetFileName).CodeAnalysisLog.xml</FxCopLogFile>
 
       <!-- WiX 2.0 (candle.exe/light.exe + wixui.wixlib/wixca.wixlib) ships inside the
-           Visual Studio 2008 SDK. WiXDir points at it (trailing backslash); the installer
-           PostBuildEvent runs candle/light from there. Edit this path if the SDK lives elsewhere. -->
-      <WiXDir>C:\Program Files (x86)\Microsoft Visual Studio 2008 SDK\VisualStudioIntegration\Tools\Wix\</WiXDir>
+           Visual Studio SDK. WiXDir points at it (trailing backslash); the installer
+           PostBuildEvent runs candle/light from there. Both the 2008 and the 2005 SDK carry
+           the same WiX 2.0, so probe for whichever is installed before giving up - a Release
+           build should not fail just because the other SDK was uninstalled. Override on the
+           command line with /p:WiXDir=... if it lives somewhere else entirely. -->
+      <WiXDir Condition=" '$(WiXDir)'=='' AND Exists('C:\Program Files (x86)\Microsoft Visual Studio 2008 SDK\VisualStudioIntegration\Tools\Wix\candle.exe') ">C:\Program Files (x86)\Microsoft Visual Studio 2008 SDK\VisualStudioIntegration\Tools\Wix\</WiXDir>
+      <WiXDir Condition=" '$(WiXDir)'=='' AND Exists('C:\Program Files (x86)\Visual Studio 2005 SDK\2007.02\VisualStudioIntegration\Tools\Wix\candle.exe') ">C:\Program Files (x86)\Visual Studio 2005 SDK\2007.02\VisualStudioIntegration\Tools\Wix\</WiXDir>
+      <WiXDir Condition=" '$(WiXDir)'=='' ">C:\Program Files (x86)\Microsoft Visual Studio 2008 SDK\VisualStudioIntegration\Tools\Wix\</WiXDir>
       <ErrorText Condition=" !Exists('$(WiXDir)candle.exe') ">Could not find WiX 2.0 (candle.exe) under '$(WiXDir)'. Install the Visual Studio 2008 SDK, or edit WiXDir in VSCmdShell.Settings.targets.</ErrorText>
       <CoreCompileDependsOn Condition=" '$(ErrorText)' != '' ">VSCmdShellDependencyMissing</CoreCompileDependsOn>
     </PropertyGroup>
