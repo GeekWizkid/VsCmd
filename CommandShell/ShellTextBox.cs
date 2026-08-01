@@ -37,6 +37,36 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         private StringBuilder buffer = new StringBuilder(1024);
 
         /// <summary>
+        /// Output waiting to be appended on the UI thread (see AddText).
+        /// </summary>
+        private StringBuilder pendingOutput = new StringBuilder(8192);
+
+        private bool flushScheduled;
+
+        /// <summary>
+        /// Index where the line currently being written starts. Needed to rewrite a line
+        /// in place when a carriage return arrives, and to work out tab stops.
+        /// </summary>
+        private int lineStartIndex;
+
+        /// <summary>
+        /// Upper bound on retained text; older lines are dropped past this.
+        /// </summary>
+        private const int MaximumScrollback = 1000000;
+
+        /// <summary>
+        /// Upper bound on the remembered last output line (see UpdateLastLine). Only the
+        /// prompt is ever read out of it, so a kilobyte is generous.
+        /// </summary>
+        private const int MaximumLastLine = 1024;
+
+        /// <summary>
+        /// Console tab stops are every 8 columns; RichEdit's own are unrelated to the
+        /// font, so tabs are expanded on the way in.
+        /// </summary>
+        private const int TabWidth = 8;
+
+        /// <summary>
         /// Reference to Visual Studio extensibility object.
         /// </summary>
 		public _DTE ExtensibilityObject
@@ -96,6 +126,12 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         /// If set to true, it means user is currently going through auto complete list by repeated presseing Tab or Shift + Tab
         /// </summary>
         private bool inAutoCompleteCycle;
+
+        /// <summary>
+        /// True while the user is walking the history with Up/Down, during which the
+        /// prefix filter set from the partially typed command stays in effect.
+        /// </summary>
+        private bool inHistoryCycle;
 
         /// <summary>
         /// Sync object used to lock textbox data entry
@@ -165,6 +201,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             matchDirectoryForStrings = new StringCollection();
             String[] myArr = new String[] { "cd"};
             matchDirectoryForStrings.AddRange(myArr);
+            this.LoadHistory();
             this.ApplyChangesFontsAndColors();
         }
 
@@ -179,6 +216,16 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 		{
 			if( disposing )
 			{
+                this.SaveHistory();
+                // Settings.Default outlives every panel, so a control that stays
+                // subscribed is never collected - and the next settings save would call
+                // back into a disposed control.
+                try { Properties.Settings.Default.SettingsSaving -= this.Default_SettingsSaving; }
+                catch (Exception) { }
+                if (this.commandBrowser != null)
+                {
+                    this.commandBrowser.Dispose();
+                }
 				if (this.shellHost != null)
                 {
                     this.shellHost.Dispose();
@@ -205,6 +252,7 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             this.ReadOnly = true;
             
             // Register for events
+            this.MouseDoubleClick += new MouseEventHandler(HandleMouseDoubleClick);
             this.KeyDown += new KeyEventHandler(HandleKeyDown);
             this.KeyPress += new KeyPressEventHandler(this.HandleKeyPressEvent);
             this.KeyUp += new KeyEventHandler(HandleKeyUp);
@@ -243,6 +291,81 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             });
             this.ContextMenu = menu;
         }
+
+        #region Jumping to a diagnostic
+
+        // Compiler and linter output is the main reason to keep a console inside the IDE,
+        // so make it navigable: double-clicking a diagnostic opens the file at that line.
+        // Covers the MSVC form "path(12): error C2065" (with an optional column) and the
+        // gcc/clang form "path:12:5: error:".
+        private static readonly Regex DiagnosticPattern = new Regex(
+            @"^\s*(?<file>(?:[A-Za-z]:)?[^:*?""<>|]+?)(?:\((?<line>\d+)(?:,\d+)?\)|:(?<line2>\d+)(?::\d+)?)\s*:",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private void HandleMouseDoubleClick(object sender, MouseEventArgs e)
+        {
+            try
+            {
+                string line = this.GetLineAt(this.GetCharIndexFromPosition(e.Location));
+                if (line == null) { return; }
+
+                Match match = DiagnosticPattern.Match(line);
+                if (!match.Success) { return; }
+
+                string file = match.Groups["file"].Value.Trim();
+                string number = match.Groups["line"].Success
+                    ? match.Groups["line"].Value
+                    : match.Groups["line2"].Value;
+                if (file.Length == 0 || number.Length == 0) { return; }
+
+                if (!Path.IsPathRooted(file))
+                {
+                    string workingDirectory = this.shellHost.GetCurrentWorkingDirectory(this.CurrentCommandLine);
+                    if (workingDirectory == null) { return; }
+                    file = Path.Combine(workingDirectory, file);
+                }
+                if (!File.Exists(file)) { return; }
+
+                this.OpenInEditor(file, int.Parse(number, System.Globalization.CultureInfo.InvariantCulture));
+            }
+            catch (Exception)
+            {
+                // Never let a stray click take Visual Studio down.
+            }
+        }
+
+        /// <summary>
+        /// Returns the whole logical line containing the given character index. Not
+        /// GetLineFromCharIndex plus Lines[], which disagree once word wrap kicks in.
+        /// </summary>
+        private string GetLineAt(int index)
+        {
+            string text = this.Text;
+            if (text.Length == 0) { return null; }
+            if (index < 0) { index = 0; }
+            if (index > text.Length - 1) { index = text.Length - 1; }
+
+            int start = text.LastIndexOf('\n', index);
+            start = (start < 0) ? 0 : start + 1;
+            int end = text.IndexOf('\n', start);
+            if (end < 0) { end = text.Length; }
+            return text.Substring(start, end - start);
+        }
+
+        private void OpenInEditor(string file, int lineNumber)
+        {
+            if (this.extensibilityObject == null) { return; }
+            this.extensibilityObject.ItemOperations.OpenFile(file, EnvDTE.Constants.vsViewKindTextView);
+            EnvDTE.Document document = this.extensibilityObject.ActiveDocument;
+            if (document == null) { return; }
+            EnvDTE.TextSelection selection = document.Selection as EnvDTE.TextSelection;
+            if (selection != null)
+            {
+                selection.GotoLine(lineNumber, false);
+            }
+        }
+
+        #endregion
 
         private const int WM_SETCURSOR = 0x0020;
 
@@ -290,7 +413,8 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                     }
                     this.Clear();
                     this.ResetAnsiState();
-                    this.history.Clear();
+                    // History deliberately survives a restart - it is the user's, not the
+                    // shell process's.
                     this.history.ResetList();
                     this.StartShell();
                 }
@@ -496,10 +620,27 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             {
                 if (Clipboard.ContainsText())
                 {
-                    string textToPaste = Clipboard.GetText();
-                    this.SelectedText = textToPaste;
+                    string textToPaste = Clipboard.GetText().Replace("\r\n", "\n").Replace('\r', '\n');
+                    if (textToPaste.IndexOf('\n') < 0)
+                    {
+                        this.SelectedText = textToPaste;
+                        return;
+                    }
+
+                    // Pasting several lines runs them one by one, the way a terminal
+                    // would. They used to be inserted as a single blob that cmd then
+                    // executed all at once, with no prompts in between and the whole
+                    // thing recorded as one history entry. A trailing fragment with no
+                    // newline is left on the command line to be finished by hand.
+                    string[] lines = textToPaste.Split('\n');
+                    for (int i = 0; i < lines.Length - 1; i++)
+                    {
+                        this.SelectedText = lines[i];
+                        this.IssueCommand();
+                    }
+                    this.SelectedText = lines[lines.Length - 1];
                 }
-                
+
             }
         }
 
@@ -541,44 +682,158 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         /// of current command line.
         /// </summary>
         /// <param name="text"></param>
+        /// <remarks>
+        /// Output is queued and drained on the UI thread, rather than marshalled per
+        /// chunk: a burst then costs one append instead of one per read, and the reader
+        /// thread never blocks waiting for a repaint. It also removes the old deadlock
+        /// risk, where the reader held the host's lock inside a synchronous Invoke while
+        /// the UI thread was waiting for that same lock.
+        /// </remarks>
         private void AddText(string text)
         {
-            if (!String.IsNullOrEmpty(text))
+            if (String.IsNullOrEmpty(text)) { return; }
+
+            bool schedule = false;
+            lock (this.pendingOutput)
             {
-                if (this.InvokeRequired)
+                this.pendingOutput.Append(text);
+                if (!this.flushScheduled)
                 {
-                    this.Invoke(
-                        new UpdateTextHandler(AddText),
-                        new object[] { text });
+                    this.flushScheduled = true;
+                    schedule = true;
                 }
-                else
+            }
+
+            if (!this.InvokeRequired)
+            {
+                // Already on the UI thread - drain now so text the caller appends around
+                // a command keeps its order.
+                this.DrainPendingOutput();
+                return;
+            }
+
+            if (schedule)
+            {
+                try
                 {
-                    if (this.ClientSize.Width > 0 && this.ClientSize.Height > 0)
-                    {
-                        string plain = this.AppendAnsiText(text);
-                        UpdateLastLine(plain);
-                    }
-                    else
-                    {
-                        // The control hasn't been drawn for the first time yet,
-                        // buffer the text until after it has been.
-                        buffer.Append(text);
-                    }
+                    this.BeginInvoke(new MethodInvoker(this.DrainPendingOutput));
+                }
+                catch (InvalidOperationException)
+                {
+                    // The window is gone; drop the text rather than take the IDE down.
+                    lock (this.pendingOutput) { this.flushScheduled = false; }
                 }
             }
         }
 
+        private void DrainPendingOutput()
+        {
+            string text;
+            lock (this.pendingOutput)
+            {
+                this.flushScheduled = false;
+                if (this.pendingOutput.Length == 0) { return; }
+                text = this.pendingOutput.ToString();
+                this.pendingOutput.Length = 0;
+            }
+
+            if (this.IsDisposed || !this.IsHandleCreated) { return; }
+
+            if (this.ClientSize.Width <= 0 || this.ClientSize.Height <= 0)
+            {
+                // The control hasn't been drawn for the first time yet,
+                // buffer the text until after it has been.
+                buffer.Append(text);
+                return;
+            }
+
+            // Keep whatever the user is selecting: output arriving a chunk at a time used
+            // to reset the selection constantly, so during a long-running command it was
+            // impossible to select and copy anything.
+            int selectionStart = this.SelectionStart;
+            int selectionLength = this.SelectionLength;
+            bool restoreSelection = selectionLength > 0 &&
+                (selectionStart + selectionLength) <= this.TextLength;
+
+            string plain = this.AppendAnsiText(text);
+            UpdateLastLine(plain);
+
+            int removed = this.TrimScrollback();
+            if (restoreSelection)
+            {
+                selectionStart -= removed;
+                if (selectionStart >= 0)
+                {
+                    this.Select(selectionStart, selectionLength);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Caps the scrollback. Nothing ever removed text before, so a "tree C:\" or a
+        /// verbose build grew the control without bound and slowed the whole IDE down,
+        /// because every coloured run re-selects into an ever larger document.
+        /// </summary>
+        /// <returns>How many characters were removed from the top.</returns>
+        private int TrimScrollback()
+        {
+            if (this.TextLength <= MaximumScrollback) { return 0; }
+
+            int cut = this.TextLength - (MaximumScrollback * 3 / 4);
+            // Trim whole lines, so the remaining text still starts at a line boundary.
+            int lineEnd = this.Text.IndexOf('\n', cut);
+            cut = (lineEnd < 0) ? this.TextLength : lineEnd + 1;
+
+            this.ReadOnly = false;
+            this.Select(0, cut);
+            this.SelectedText = String.Empty;
+            this.ReadOnly = true;
+            this.Select(this.TextLength, 0);
+
+            this.CurrentCommandStartIndex = Math.Max(0, this.CurrentCommandStartIndex - cut);
+            this.CommandBrowserStartIndex = Math.Max(0, this.CommandBrowserStartIndex - cut);
+            this.lineStartIndex = Math.Max(0, this.lineStartIndex - cut);
+            return cut;
+        }
+
+        /// <summary>
+        /// Remembers the last line of output, which is what Tab completion parses the
+        /// working directory out of (see CommandShellHost.GetCurrentWorkingDirectory).
+        /// </summary>
+        /// <remarks>
+        /// The argument comes from AppendAnsiText, which deliberately normalises line
+        /// endings to a bare '\n': a carriage return is state there, not text, because a
+        /// lone CR means "redraw this line" for progress bars. So the separator to look
+        /// for is '\n' - testing for Environment.NewLine ("\r\n") never matched, the
+        /// whole chunk was kept as the "last line", the prompt never parsed, and Tab
+        /// silently completed nothing.
+        /// </remarks>
         private void UpdateLastLine(string text)
         {
-            if (text.Contains(Environment.NewLine))
+            int lineBreak = text.LastIndexOf('\n');
+            if (lineBreak >= 0)
             {
-                this.LastAppendedLine = text.Substring(
-                text.LastIndexOf(Environment.NewLine) + Environment.NewLine.Length);
+                this.LastAppendedLine = text.Substring(lineBreak + 1);
             }
             else
             {
-                this.LastAppendedLine = text;
+                // No line break in this chunk, so it continues the line the previous one
+                // left open. Replacing here would keep only the tail: cmd.exe can split a
+                // prompt across two reads ("D:\wo" then "rk>"), and a chunk holding only a
+                // colour escape produces no plain text at all - both used to wipe the
+                // remembered prompt and leave Tab with no directory to complete against.
+                string carried = (this.LastAppendedLine == null) ? String.Empty : this.LastAppendedLine;
+                this.LastAppendedLine = carried + text;
             }
+
+            // A program that redraws with bare carriage returns and never emits a newline
+            // would otherwise grow this without bound.
+            if (this.LastAppendedLine.Length > MaximumLastLine)
+            {
+                this.LastAppendedLine = this.LastAppendedLine.Substring(
+                    this.LastAppendedLine.Length - MaximumLastLine);
+            }
+
             this.CurrentCommandStartIndex = this.TextLength;
         }
 
@@ -645,6 +900,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         private bool ansiUnderline;
         private bool ansiReverse;
 
+        /// <summary>
+        /// A carriage return has been seen and we do not yet know whether it starts a CRLF
+        /// or is a bare CR asking for the line to be rewritten. Kept across calls because
+        /// the pair can straddle two reads.
+        /// </summary>
+        private bool pendingCarriageReturn;
+
         private static readonly Color[] AnsiPalette = new Color[]
         {
             Color.FromArgb(0, 0, 0),       Color.FromArgb(205, 0, 0),
@@ -667,6 +929,8 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             ansiBold = false;
             ansiUnderline = false;
             ansiReverse = false;
+            pendingCarriageReturn = false;
+            lineStartIndex = this.TextLength;
         }
 
         /// <summary>
@@ -679,15 +943,62 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         {
             StringBuilder run = new StringBuilder(text.Length);
             StringBuilder plain = new StringBuilder(text.Length);
+            int plainLineStart = 0;
             for (int i = 0; i < text.Length; i++)
             {
                 char c = text[i];
                 switch (ansiState)
                 {
                     case AnsiState.Text:
-                        if (c == '\x1b')
+                        if (this.pendingCarriageReturn)
                         {
-                            ansiState = AnsiState.Esc;
+                            this.pendingCarriageReturn = false;
+                            if (c == '\n')
+                            {
+                                // An ordinary CRLF, possibly split across two reads.
+                                run.Append('\n');
+                                plain.Append('\n');
+                                plainLineStart = plain.Length;
+                                break;
+                            }
+                            // A bare CR: the program is redrawing the line it just wrote -
+                            // a progress bar. Throw the old line away so the new frame
+                            // replaces it instead of stacking up below it.
+                            FlushRun(run);
+                            EraseCurrentLine();
+                            plain.Length = plainLineStart;
+                        }
+
+                        if (c == '\x1b') { ansiState = AnsiState.Esc; }
+                        else if (c == '\r') { this.pendingCarriageReturn = true; }
+                        else if (c == '\n')
+                        {
+                            run.Append('\n');
+                            plain.Append('\n');
+                            plainLineStart = plain.Length;
+                        }
+                        else if (c == '\t')
+                        {
+                            int spaces = TabWidth - (CurrentColumn(run) % TabWidth);
+                            run.Append(' ', spaces);
+                            plain.Append(' ', spaces);
+                        }
+                        else if (c == '\b')
+                        {
+                            if (run.Length > 0) { run.Length--; }
+                            else { EraseLastCharacter(); }
+                            if (plain.Length > plainLineStart) { plain.Length--; }
+                        }
+                        else if (c == '\a')
+                        {
+                            // Bell: nothing to draw. Printing it left a stray glyph.
+                        }
+                        else if (c == '\f')
+                        {
+                            FlushRun(run);
+                            ClearScreen();
+                            plain.Length = 0;
+                            plainLineStart = 0;
                         }
                         else
                         {
@@ -709,6 +1020,24 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                             {
                                 FlushRun(run);
                                 ApplySgr(ansiSeq.ToString());
+                            }
+                            else if (c == 'J' && FirstParameter(ansiSeq.ToString(), 0) >= 2)
+                            {
+                                // Erase display - what "cls" inside a batch file, and any
+                                // program that repaints, actually emits.
+                                FlushRun(run);
+                                ClearScreen();
+                                plain.Length = 0;
+                                plainLineStart = 0;
+                            }
+                            else if ((c == 'K' && FirstParameter(ansiSeq.ToString(), 0) == 2) ||
+                                     (c == 'G' && FirstParameter(ansiSeq.ToString(), 1) <= 1))
+                            {
+                                // Erase the line, or jump back to column 1 - both mean the
+                                // line is about to be rewritten.
+                                FlushRun(run);
+                                EraseCurrentLine();
+                                plain.Length = plainLineStart;
                             }
                             ansiSeq.Length = 0;
                             ansiState = AnsiState.Text;
@@ -740,6 +1069,70 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             run.Length = 0;
         }
 
+        /// <summary>
+        /// Column the next character would land in, counting the text already written plus
+        /// whatever is still buffered in the current run.
+        /// </summary>
+        private int CurrentColumn(StringBuilder run)
+        {
+            for (int i = run.Length - 1; i >= 0; i--)
+            {
+                if (run[i] == '\n') { return run.Length - i - 1; }
+            }
+            int column = this.TextLength - this.lineStartIndex + run.Length;
+            return column < 0 ? 0 : column;
+        }
+
+        /// <summary>
+        /// Reads the first numeric parameter of a CSI sequence, or the supplied default
+        /// when it is absent ("ESC[J" means the same as "ESC[0J").
+        /// </summary>
+        private static int FirstParameter(string parameters, int fallback)
+        {
+            if (parameters.Length == 0) { return fallback; }
+            int end = parameters.IndexOf(';');
+            string first = (end < 0) ? parameters : parameters.Substring(0, end);
+            int value;
+            if (first.Length == 0 || !int.TryParse(first, out value)) { return fallback; }
+            return value;
+        }
+
+        /// <summary>
+        /// Removes the text written since the start of the current line, so the next
+        /// characters redraw it.
+        /// </summary>
+        private void EraseCurrentLine()
+        {
+            if (this.lineStartIndex > this.TextLength) { this.lineStartIndex = this.TextLength; }
+            if (this.TextLength > this.lineStartIndex)
+            {
+                this.ReadOnly = false;
+                this.Select(this.lineStartIndex, this.TextLength - this.lineStartIndex);
+                this.SelectedText = String.Empty;
+                this.ReadOnly = true;
+            }
+            this.Select(this.TextLength, 0);
+        }
+
+        private void EraseLastCharacter()
+        {
+            if (this.TextLength > this.lineStartIndex)
+            {
+                this.ReadOnly = false;
+                this.Select(this.TextLength - 1, 1);
+                this.SelectedText = String.Empty;
+                this.ReadOnly = true;
+                this.Select(this.TextLength, 0);
+            }
+        }
+
+        private void ClearScreen()
+        {
+            this.Clear();
+            this.lineStartIndex = 0;
+            this.CommandBrowserStartIndex = 0;
+        }
+
         private void AppendColouredRun(string s)
         {
             Color fore;
@@ -757,6 +1150,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             int start = this.TextLength;
             this.AppendText(s);
             int len = this.TextLength - start;
+
+            // Remember where the last line begins so a carriage return can rewrite it and
+            // tabs can be expanded. The run never contains '\r', so its characters map one
+            // to one onto the control's text.
+            int lastNewline = s.LastIndexOf('\n');
+            if (lastNewline >= 0) { this.lineStartIndex = start + lastNewline + 1; }
+
             if (len <= 0) return;
 
             this.Select(start, len);
@@ -1089,6 +1489,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                 /// auto complete cycle.
                 this.inAutoCompleteCycle = false;
             }
+            if (!(e.KeyData == Keys.Up || e.KeyData == Keys.Down) && this.inHistoryCycle)
+            {
+                // Likewise for history recall: anything else ends the cycle, so the next
+                // Up re-reads the prefix from what is typed then.
+                this.inHistoryCycle = false;
+                this.history.Prefix = null;
+            }
             /// Need to handle all key down events to avoid beeping of RichTextBox
             /// because it is set to readonly.
             switch (e.KeyData)
@@ -1175,6 +1582,15 @@ namespace Microsoft.VSPowerToys.VSCmdShell
                     this.PasteText(null, null);
                     break;
 
+                // The console-style clipboard bindings, which did nothing at all before.
+                case Keys.Insert | Keys.Shift:
+                    this.PasteText(null, null);
+                    break;
+
+                case Keys.Insert | Keys.Control:
+                    this.CopyText(null, null);
+                    break;
+
                 default:
                     break;
             }
@@ -1190,6 +1606,15 @@ namespace Microsoft.VSPowerToys.VSCmdShell
         {
             try
             {
+            if (this.SelectionStart < this.CurrentCommandStartIndex &&
+                !Char.IsControl(e.KeyChar) &&
+                (!this.isApplicationRunning || this.inReadLine))
+            {
+                // Typing after clicking somewhere in the scrollback used to be swallowed.
+                // Jump to the prompt and take the keystroke, like a real terminal.
+                this.Select(this.TextLength, 0);
+            }
+
             if (this.SelectionStart >= this.CurrentCommandStartIndex &&
                 (!this.isApplicationRunning || this.inReadLine))
             {
@@ -1295,7 +1720,12 @@ namespace Microsoft.VSPowerToys.VSCmdShell
             {
                 lock (this.syncObject)
                 {
-                    history.AddFirst(command);
+                    // Don't stack repeats: running the same command three times should
+                    // still be one Up away, not three.
+                    if (history.First == null || !history.First.Value.Equals(command))
+                    {
+                        history.AddFirst(command);
+                    }
                     history.ResetPosition();
                 }
             }
@@ -1503,11 +1933,83 @@ namespace Microsoft.VSPowerToys.VSCmdShell
 		{
             lock (this.syncObject)
             {
+                if (!this.inHistoryCycle)
+                {
+                    // Recall is filtered by whatever has been typed so far: type "git",
+                    // press Up, and only previous git commands come back. The collection
+                    // has always supported this - nothing ever set the prefix.
+                    this.history.Prefix = this.CurrentCommandText;
+                    this.inHistoryCycle = true;
+                }
                 Select(TextLength - this.CurrentCommandText.Length, this.CurrentCommandText.Length);
                 string last = history.GetHistoryEntry(getNext);
                 SelectedText = last;
 		    }
         }
+
+        #region Persistent history
+
+        private const int MaximumHistoryEntries = 500;
+
+        private static string HistoryFilePath
+        {
+            get
+            {
+                return Path.Combine(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        "VSCmdShell"),
+                    "history.txt");
+            }
+        }
+
+        /// <summary>
+        /// Restores the previous session's command history. Stored newest first, so
+        /// replaying it backwards through AddFirst preserves the original order.
+        /// </summary>
+        private void LoadHistory()
+        {
+            try
+            {
+                string path = HistoryFilePath;
+                if (!File.Exists(path)) { return; }
+                string[] lines = File.ReadAllLines(path);
+                for (int i = lines.Length - 1; i >= 0; i--)
+                {
+                    if (lines[i].Length > 0) { this.history.AddFirst(lines[i]); }
+                }
+                this.history.ResetPosition();
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (System.Security.SecurityException) { }
+        }
+
+        private void SaveHistory()
+        {
+            try
+            {
+                string path = HistoryFilePath;
+                string directory = Path.GetDirectoryName(path);
+                if (!Directory.Exists(directory)) { Directory.CreateDirectory(directory); }
+                using (StreamWriter writer = new StreamWriter(path, false, Encoding.UTF8))
+                {
+                    int written = 0;
+                    for (LinkedListNode<string> node = this.history.First;
+                         node != null && written < MaximumHistoryEntries;
+                         node = node.Next, written++)
+                    {
+                        writer.WriteLine(node.Value);
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (System.Security.SecurityException) { }
+        }
+
+        #endregion
 
 		#endregion
 

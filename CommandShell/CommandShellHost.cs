@@ -33,9 +33,13 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
         /// </summary>
         private Process shellProcess;
 
-        private byte[] errorBuffer = new byte[1024];
+        // Sized for throughput: every completed read costs a marshalled call to the UI
+        // thread, so 1 KB buffers turned a big "type" or a verbose build into thousands of
+        // round-trips and made the IDE crawl - and, because the pipe backpressures, the
+        // child ran no faster than the panel could repaint.
+        private byte[] errorBuffer = new byte[32768];
 
-        private byte[] outputBuffer = new byte[1024];
+        private byte[] outputBuffer = new byte[32768];
 
         /// <summary>
         /// Stateful decoders for the redirected output/error streams. Unlike calling
@@ -301,6 +305,12 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 info.EnvironmentVariables["GIT_CONFIG_COUNT"] = "1";
                 info.EnvironmentVariables["GIT_CONFIG_KEY_0"] = "color.ui";
                 info.EnvironmentVariables["GIT_CONFIG_VALUE_0"] = "always";
+
+                // The shell's console has no window, so anything that stops to ask for
+                // credentials on it hangs with nothing to type into and no way to tell why.
+                // Make git report the failure instead; the credential manager's own GUI
+                // prompt is unaffected, since that is not a terminal prompt.
+                info.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
 
                 this.shellProcess = System.Diagnostics.Process.Start(info);
 
@@ -634,12 +644,11 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 int cb = this.shellProcess.StandardError.BaseStream.EndRead(result);
                 if (cb > 0)
                 {
+                    // Passed through verbatim, carriage returns included: the UI turns a
+                    // bare CR into "rewrite the current line", which is how progress bars
+                    // (git, pip, npm) are meant to render. Stripping it here used to stack
+                    // every frame of the animation on top of each other.
                     string s = DecodeChunk(this.errorDecoder, errorBuffer, cb);
-
-                    // prepare for ipconfig.exe and so on.
-                    s = s.Replace("\r\n", "\n");
-                    s = s.Replace("\r", "");
-                    s = s.Replace("\n", "\r\n");
 
                     // Write, not WriteLine: this is a raw chunk of a byte stream, not a
                     // line. Reads end wherever the 1024-byte buffer fills, so appending a
@@ -666,12 +675,8 @@ namespace Microsoft.VSPowerToys.VSCmdShell.Hosts
                 int cb = this.shellProcess.StandardOutput.BaseStream.EndRead(result);
                 if (cb > 0)
                 {
+                    // Verbatim, carriage returns included - see OnErrorInput.
                     string s = DecodeChunk(this.outputDecoder, outputBuffer, cb);
-
-                    // prepare for ipconfig.exe and so on.
-                    s = s.Replace("\r\n", "\n");
-                    s = s.Replace("\r", "");
-                    s = s.Replace("\n", "\r\n");
 
                     // cmd echoes back every command it reads from the pipe. Strip that echo
                     // by prefix rather than comparing the whole read: a read ends wherever
